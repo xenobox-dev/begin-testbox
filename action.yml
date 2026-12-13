@@ -1,0 +1,113 @@
+name: 'Begin XenoCI Testbox'
+description: 'Start a XenoCI Testbox session: phone home, install the SSH key, open the outbound tunnel and start the heartbeat.'
+
+inputs:
+  testbox_id:
+    description: 'Testbox session ID (from workflow_dispatch input). Leave empty for validation mode.'
+    required: false
+    default: ''
+  api_url:
+    description: 'Override the XenoCI API URL (default: https://api.xenobox.dev)'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Check mode
+      shell: bash
+      run: |
+        if [ -z "${{ inputs.testbox_id }}" ]; then
+          echo "::notice::Running in validation mode: setup steps are checked without starting a testbox session."
+        fi
+
+    - name: Check runner
+      id: runner
+      shell: bash
+      run: |
+        case "${RUNNER_NAME:-}" in
+          xenoci-*) echo "available=true" >> "$GITHUB_OUTPUT" ;;
+          *)
+            echo "::warning::This job is not on a XenoCI runner (runs-on: xenoci-macos); testbox setup is skipped."
+            echo "available=false" >> "$GITHUB_OUTPUT" ;;
+        esac
+
+    - name: Phone home and configure testbox
+      if: steps.runner.outputs.available == 'true' && inputs.testbox_id
+      shell: bash
+      env:
+        TESTBOX_ID: ${{ inputs.testbox_id }}
+        API_URL_OVERRIDE: ${{ inputs.api_url }}
+      run: |
+        STATE=/tmp/.testbox
+        mkdir -p "$STATE"
+        chmod 700 "$STATE"
+        API_URL="${API_URL_OVERRIDE:-https://api.xenobox.dev}"
+        API_URL="${API_URL%/}"
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::The testbox job needs 'permissions: id-token: write' so it can prove to XenoCI which run it is."
+          exit 1
+        fi
+        echo "$TESTBOX_ID" > "$STATE/testbox_id"
+        echo "$API_URL" > "$STATE/api_url"
+        echo "$GITHUB_WORKSPACE" > "$STATE/working_directory"
+        echo "$GITHUB_RUN_ID" > "$STATE/adopted_run_id"
+        echo "$ACTIONS_ID_TOKEN_REQUEST_URL" > "$STATE/oidc_url"
+        echo "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$STATE/oidc_request_token"
+        chmod 600 "$STATE"/*
+        cp "$GITHUB_ACTION_PATH/pump.py" "$STATE/pump.py"
+
+        PHONE_HOME_DEADLINE=$(( $(date +%s) + 90 ))
+        ATTEMPT=0
+        while true; do
+          ATTEMPT=$((ATTEMPT + 1))
+          HTTP_CODE=$(python3 "$STATE/pump.py" phone-home hydrating "$STATE/phone_home_response") || HTTP_CODE=000
+          case "$HTTP_CODE" in
+            2??) break ;;
+            000|408|425|429|5??) ;;
+            *)
+              echo "::error::Testbox phone-home rejected (HTTP ${HTTP_CODE}): $(cat "$STATE/phone_home_response" 2>/dev/null)"
+              exit 1 ;;
+          esac
+          if [ "$(date +%s)" -ge "$PHONE_HOME_DEADLINE" ]; then
+            echo "::error::Testbox phone-home did not succeed before the deadline (last HTTP ${HTTP_CODE}, ${ATTEMPT} attempts): $(cat "$STATE/phone_home_response" 2>/dev/null)"
+            exit 1
+          fi
+          echo "Phone-home not accepted yet (HTTP ${HTTP_CODE}, attempt ${ATTEMPT}); retrying in 2s"
+          sleep 2
+        done
+
+        python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); open(sys.argv[2],"w").write((d.get("ssh_public_key") or "")+"\n"); open(sys.argv[3],"w").write(str(d.get("idle_timeout") or 30)+"\n")' \
+          "$STATE/phone_home_response" "$STATE/ssh_public_key" "$STATE/idle_timeout"
+        rm -f "$STATE/phone_home_response"
+        echo "Testbox initialized: testbox_id=${TESTBOX_ID} (phone-home accepted after ${ATTEMPT} attempt(s))"
+
+    - name: Install SSH public key
+      if: steps.runner.outputs.available == 'true' && inputs.testbox_id
+      shell: bash
+      run: |
+        STATE=/tmp/.testbox
+        SSH_PUBLIC_KEY=$(cat "$STATE/ssh_public_key" 2>/dev/null)
+        if [ -n "$SSH_PUBLIC_KEY" ]; then
+          mkdir -p ~/.ssh
+          touch ~/.ssh/authorized_keys
+          grep -qxF "$SSH_PUBLIC_KEY" ~/.ssh/authorized_keys || echo "$SSH_PUBLIC_KEY" >> ~/.ssh/authorized_keys
+          chmod 700 ~/.ssh
+          chmod 600 ~/.ssh/authorized_keys
+          echo "SSH public key installed"
+        fi
+        if ! python3 -c 'import socket; socket.create_connection(("127.0.0.1", 22), 2).close()' 2>/dev/null; then
+          sudo -n systemsetup -setremotelogin on >/dev/null 2>&1 || sudo -n launchctl load -w /System/Library/LaunchDaemons/ssh.plist >/dev/null 2>&1 || sudo -n systemctl start ssh >/dev/null 2>&1 || true
+        fi
+        command -v rsync >/dev/null || echo "::warning::rsync is not installed on this runner; testbox run cannot sync files"
+
+    - name: Start tunnel and heartbeat
+      if: steps.runner.outputs.available == 'true' && inputs.testbox_id
+      shell: bash
+      run: |
+        STATE=/tmp/.testbox
+        nohup python3 "$STATE/pump.py" serve </dev/null >"$STATE/pump.log" 2>&1 &
+        PUMP_PID=$!
+        echo "$PUMP_PID" > "$STATE/pump_pid"
+        disown "$PUMP_PID"
+        echo "Tunnel and heartbeat started (PID $PUMP_PID, heartbeat every 30s, disowned)"
